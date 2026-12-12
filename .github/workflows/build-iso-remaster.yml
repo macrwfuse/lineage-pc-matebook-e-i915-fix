@@ -55,7 +55,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      PC_SECUREBOOT_KEYS: ${{ runner.temp }}/pc-keys
+      PC_SECUREBOOT_KEYS: ${{ github.workspace }}/pc-keys
       SB_PRIVATE_KEY: ${{ secrets.SB_PRIVATE_KEY }}
       SB_CERT: ${{ secrets.SB_CERT }}
 
