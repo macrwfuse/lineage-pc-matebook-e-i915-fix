@@ -1,0 +1,49 @@
+From: FydeOS/Deepin i915 work (MateBook E 2022)
+Subject: [PATCH] drm/i915/dsb: do not use the DSB for DSI outputs
+
+DSB plane/color programming (commit 45c548642b56 "drm/i915/dsb: Use DSB for
+plane/color management updates") upsets the dual-link DSI panel on the
+Huawei MateBook E (2022): the panel latches stale data and the image tears.
+Fall back to plain MMIO for DSI outputs; that is only slower, never broken.
+
+The check runs only when the DSB would be created, so non-DSI outputs keep
+the DSB.
+
+--- a/drivers/gpu/drm/i915/display/intel_dsb.c
++++ b/drivers/gpu/drm/i915/display/intel_dsb.c
+@@ -1018,6 +1018,7 @@
+ 				    unsigned int max_cmds)
+ {
+ 	struct intel_display *display = to_intel_display(state);
++	const struct intel_crtc_state *crtc_state;
+ 	struct intel_dsb_buffer *dsb_buf;
+ 	struct ref_tracker *wakeref;
+ 	struct intel_dsb *dsb;
+@@ -1029,6 +1030,27 @@
+ 	if (!display->params.enable_dsb)
+ 		return NULL;
+ 
++	/*
++	 * DSB plane/color programming (commit 45c548642b56 "drm/i915/dsb: Use
++	 * DSB for plane/color management updates") upsets the dual-link DSI
++	 * panel on the Huawei MateBook E (2022): the panel latches stale data
++	 * and the image tears. Fall back to plain MMIO for DSI outputs; that is
++	 * only slower, never broken.
++	 */
++	crtc_state = intel_atomic_get_new_crtc_state(state, crtc);
++	if (crtc_state && intel_crtc_has_type(crtc_state, INTEL_OUTPUT_DSI)) {
++		/*
++		 * drm_info_once(), not drm_dbg_kms(): drm.debug bit 2 is off
++		 * by default, so a debug-level line would prove nothing. This
++		 * is re-entered on every commit, and one line per boot is
++		 * enough to show the DSB is bypassed for the DSI pipe.
++		 */
++		drm_info_once(display->drm,
++			      "[CRTC:%d:%s] DSB not used for DSI output, falling back to MMIO\n",
++			      crtc->base.base.id, crtc->base.name);
++		return NULL;
++	}
++
+ 	dsb = kzalloc_obj(*dsb);
+ 	if (!dsb)
+ 		goto out;

@@ -1,0 +1,155 @@
+name: build-i915
+
+# Compiles drivers/gpu/drm/i915 (CONFIG_DRM_I915=m, as the LineageOS-for-PCs kernel
+# builds it) from a vanilla Linux 7.2 tree with the MateBook E patches in patches/
+# applied, and keeps i915.ko as the artifact. The patches touch i915 display code
+# only; nothing else in the kernel is changed.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KVER: "7.2"
+  KERNEL_URL: "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.2.tar.xz"
+
+jobs:
+  # Fast check: the patches apply cleanly to both the 7.2 release and the 7.2.15
+  # stable tree the PC kernel follows (linux-surface's patch sets are for 7.2).
+  patch-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Apply to 7.2 and 7.2.15
+        run: |
+          set -e
+          for v in 7.2 7.2.15; do
+            curl -fsSL --retry 3 -o "linux-$v.tar.xz" \
+              "https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-$v.tar.xz"
+            tar -xJf "linux-$v.tar.xz"
+            echo "== linux-$v"
+            for p in patches/*.patch; do
+              echo "-- $(basename "$p")"
+              (cd "linux-$v" && git apply --verbose "$p")
+            done
+            find "linux-$v" -name '*.rej' -o -name '*.orig' | (! grep .) || {
+              echo "rejects in linux-$v" >&2; exit 1; }
+            echo "linux-$v: all patches applied"
+          done
+
+      - name: The patched code is what the artifacts were built from
+        run: |
+          set -e
+          grep -q 'Not touching native DSI GPIOs' \
+            linux-7.2/drivers/gpu/drm/i915/display/intel_dsi_vbt.c
+          grep -q 'DSB not used for DSI output' \
+            linux-7.2/drivers/gpu/drm/i915/display/intel_dsb.c
+          grep -q 'DSI legacy cursor fastpath' \
+            linux-7.2/drivers/gpu/drm/i915/display/intel_cursor.c
+          grep -q 'gen11_dsi_suspend' \
+            linux-7.2/drivers/gpu/drm/i915/display/icl_dsi.c
+          echo ok
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    needs: patch-check
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 \
+            bc bison flex libelf-dev libssl-dev xz-utils zstd make git curl
+
+      - name: Cache the kernel tarball
+        uses: actions/cache@v4
+        with:
+          path: linux-${{ env.KVER }}.tar.xz
+          key: linux-tarball-${{ env.KVER }}-v1
+
+      - name: Download Linux ${{ env.KVER }}
+        run: |
+          if [ ! -s "linux-${KVER}.tar.xz" ]; then
+            curl -fL --retry 3 -o "linux-${KVER}.tar.xz" "$KERNEL_URL"
+          fi
+          tar -xJf "linux-${KVER}.tar.xz"
+
+      - name: Apply patches
+        run: |
+          set -e
+          cd "linux-${KVER}"
+          for p in ../patches/*.patch; do
+            echo "== $(basename "$p")"
+            git apply -v "$p"
+          done
+
+      - name: Configure
+        run: |
+          set -e
+          cd "linux-${KVER}"
+          make defconfig
+          # i915 exactly as the PC kernel builds it: a module on top of built-in DRM.
+          ./scripts/config --enable DRM --module DRM_I915
+          # The runner has no Secure Boot key pair and packages no modules.
+          ./scripts/config --disable MODULE_SIG --disable MODULE_SIG_ALL --disable MODULE_SIG_FORCE
+          # Warnings are not failures, and UBSAN turns upstream warnings into failures.
+          ./scripts/config --disable WERROR --disable UBSAN --disable UBSAN_BOUNDS --disable UBSAN_SHIFT
+          # No debug info or BTF: i915.ko stays small and nothing here needs either.
+          ./scripts/config --disable DEBUG_INFO --enable DEBUG_INFO_NONE \
+                           --disable DEBUG_INFO_BTF --disable DEBUG_INFO_BTF_MODULES
+          make olddefconfig
+          grep -E '^CONFIG_(DRM|DRM_I915|MODULES|DEBUG_INFO_NONE)=' .config
+          grep -q '^CONFIG_DRM_I915=m$' .config
+
+      - name: Build
+        run: |
+          set -e
+          cd "linux-${KVER}"
+          make -j"$(nproc)" LLVM=-18 bzImage modules 2>&1 | tee ../build.log
+          test -f drivers/gpu/drm/i915/i915.ko
+
+      - name: Check the patched code is in i915.ko
+        run: |
+          set -e
+          cd "linux-${KVER}"
+          ko=drivers/gpu/drm/i915/i915.ko
+          ls -l "$ko"
+          for s in \
+            "Not touching native DSI GPIOs" \
+            "DSB not used for DSI output" \
+            "DSI legacy cursor fastpath" \
+            "DSI suspend: panel will be re-powered" \
+            "DSI resume: replaying native MIPI GPIO"; do
+            if ! grep -aq "$s" "$ko"; then
+              echo "MISSING in i915.ko: $s" >&2
+              exit 1
+            fi
+            echo "found: $s"
+          done
+
+      - name: Package
+        run: |
+          set -e
+          mkdir -p out
+          cp "linux-${KVER}/drivers/gpu/drm/i915/i915.ko" out/
+          cp "linux-${KVER}/arch/x86/boot/bzImage" out/
+          cp "linux-${KVER}/.config" out/config-7.2-mbe-ci
+          cp build.log out/
+          (cd out && sha256sum i915.ko bzImage config-7.2-mbe-ci > SHA256SUMS)
+          cat out/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: i915-matebook-e-7.2
+          path: out/
+          if-no-files-found: error
