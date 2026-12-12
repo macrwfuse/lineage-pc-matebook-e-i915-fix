@@ -1,0 +1,369 @@
+name: build-iso-remaster
+
+# Kernel + ISO remaster for MateBook E 2022 (LineageOS for PCs, Linux 7.2).
+# Does not rebuild Android: starts from a released ISO, replaces only /lineage/kernel and the
+# modules in system.img. Triggered manually because a full kernel build is expensive.
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Official ISO to remaster
+        type: choice
+        default: microg
+        options:
+          - microg
+          - gapps
+      jobs:
+        description: Kernel build jobs (4 is safe on a standard 4-vCPU runner)
+        type: string
+        default: "4"
+      extra_modules:
+        description: Also build wl, facetimehd and vd55g0 out-of-tree modules
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iso-remaster-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  KVER: "7.2.15"
+  KERNEL_TARBALL: linux-7.2.15.tar.xz
+  KERNEL_URL: https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.2.15.tar.xz
+  DEVICE_TREE: ${{ github.workspace }}/device/pc/pc_x86_64
+  KERNEL_SRC: ${{ github.workspace }}/kernel/pc
+  KERNEL_OUT: ${{ github.workspace }}/out/kernel-pc
+  KERNEL_CLANG: ${{ github.workspace }}/clang-bin
+  KERNEL_ANDROID_BASE: ${{ github.workspace }}/kernel/configs/b/android-6.12/android-base.config
+  KERNEL_JOBS: ${{ inputs.jobs }}
+  KERNEL_WL: ${{ inputs.extra_modules && '1' || '0' }}
+  KERNEL_FACETIMEHD: ${{ inputs.extra_modules && '1' || '0' }}
+  KERNEL_VD55G0: ${{ inputs.extra_modules && '1' || '0' }}
+  LIBCLANG_PATH: /usr/lib/llvm-18/lib
+  LOCALVERSION: ""
+
+jobs:
+  remaster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      PC_SECUREBOOT_KEYS: ${{ runner.temp }}/pc-keys
+      SB_PRIVATE_KEY: ${{ secrets.SB_PRIVATE_KEY }}
+      SB_CERT: ${{ secrets.SB_CERT }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and remaster tools
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 libclang-18-dev \
+            bc bison flex libelf-dev libssl-dev zlib1g-dev \
+            xz-utils zstd make git curl patch \
+            openssl sbsigntool \
+            xorriso e2fsprogs kmod mtools \
+            python3 python3-pip
+
+      - name: Build clang symlink farm for LLVM=1
+        run: |
+          set -e
+          mkdir -p "$KERNEL_CLANG"
+          link() {
+            local target=$1 source=$2
+            if command -v "$source" >/dev/null 2>&1; then
+              ln -sf "$(command -v "$source")" "$KERNEL_CLANG/$target"
+            fi
+          }
+          link clang clang-18
+          link clang++ clang++-18
+          link ld.lld ld.lld-18
+          link lld lld-18
+          link llvm-config llvm-config-18
+          for tool in ar nm objcopy objdump readelf readobj ranlib strip profdata cov \
+                      symbolizer addr2line; do
+            link "llvm-$tool" "llvm-$tool-18"
+          done
+          ls -l "$KERNEL_CLANG"
+
+      - name: Install Fedora-matching Rust toolchain
+        run: |
+          set -e
+          rust_ok=1
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
+            sh -s -- -y --profile minimal --default-toolchain 1.99.1 --component rust-src || rust_ok=0
+          if [[ $rust_ok == 1 ]]; then
+            . "$HOME/.cargo/env"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+            rustc --version
+            cargo install --locked --version 0.71.1 bindgen-cli || rust_ok=0
+          fi
+          if [[ $rust_ok == 1 ]]; then
+            echo "CI_RUST_DISABLE=0" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Rust 1.99.1/bindgen unavailable; building with CONFIG_RUST=n"
+            echo "CI_RUST_DISABLE=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Cache the Linux tarball
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.KERNEL_TARBALL }}
+          key: linux-tarball-${{ env.KVER }}-v1
+
+      - name: Download Linux ${{ env.KVER }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -e
+          if [[ ! -s "$KERNEL_TARBALL" ]]; then
+            curl -fL --retry 3 -o "$KERNEL_TARBALL" "$KERNEL_URL"
+          fi
+          ls -lh "$KERNEL_TARBALL"
+
+      - name: Clone pinned device tree and build inputs
+        run: |
+          set -e
+          clone_pin() {
+            local url=$1 ref=$2 dir=$3
+            mkdir -p "$dir"
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$url"
+            git -C "$dir" fetch -q --depth 1 origin "$ref"
+            git -C "$dir" checkout -q FETCH_HEAD
+          }
+          clone_pin https://github.com/mateusseiboth/android_device_pc_x86_64.git \
+            93bc9e718d8625c26c0dc87c340db91f9550664e \
+            "$DEVICE_TREE"
+          clone_pin https://github.com/LineageOS/android_kernel_configs.git \
+            200b3987b78fc25015bf826b281f0c3851daf146 \
+            "$GITHUB_WORKSPACE/kernel/configs"
+          clone_pin https://github.com/mateusseiboth/linux-surface.git \
+            3c4b467134a90e07f8e444762bac0bf4be1d315e \
+            "$GITHUB_WORKSPACE/external/linux-surface"
+          clone_pin https://github.com/mateusseiboth/broadcom-wl-linux-mainline.git \
+            29581bab82db11a265d821e449efabba70909adf \
+            "$GITHUB_WORKSPACE/external/broadcom-wl"
+
+      - name: Prepare the kernel/pc git tree
+        run: |
+          set -e
+          mkdir -p "$KERNEL_SRC"
+          tar -xJf "$GITHUB_WORKSPACE/$KERNEL_TARBALL" --strip-components=1 -C "$KERNEL_SRC"
+          git -C "$KERNEL_SRC" init -q
+          git -C "$KERNEL_SRC" config user.email ci@users.noreply.github.com
+          git -C "$KERNEL_SRC" config user.name ci
+          git -C "$KERNEL_SRC" add -A
+          git -C "$KERNEL_SRC" commit -qm "Linux $KVER"
+
+      - name: Add the i915 patches and CI config fragment
+        run: |
+          set -e
+          cp "$GITHUB_WORKSPACE"/patches/004*.patch "$DEVICE_TREE/kernel/patches/"
+          # 0043 changes the signature introduced by 0040, so only the whole series is checkable.
+          # apply the four patches here in order; build_kernel.sh resets and reapplies every
+          # file in kernel/patches/, so this is also an exact check that build_kernel.sh can do it.
+          for p in "$GITHUB_WORKSPACE"/patches/004*.patch; do
+            echo "-- applying $(basename "$p")"
+            git -C "$KERNEL_SRC" apply "$p"
+          done
+          fragment="$DEVICE_TREE/kernel/config.d/zz-ci-remaster.config"
+          cat > "$fragment" <<'EOF'
+          # CONFIG_MODULE_COMPRESS is not set
+          # CONFIG_MODULE_COMPRESS_XZ is not set
+          # CONFIG_DEBUG_INFO_BTF_MODULES is not set
+          CONFIG_DEBUG_INFO_NONE=y
+          EOF
+          if [[ ${CI_RUST_DISABLE:-0} == 1 ]]; then
+            echo '# CONFIG_RUST is not set' >> "$fragment"
+          fi
+          cat "$fragment"
+
+      - name: Import fixed Secure Boot key from secrets
+        if: env.SB_PRIVATE_KEY != '' && env.SB_CERT != ''
+        run: |
+          set -e
+          install -d -m 700 "$PC_SECUREBOOT_KEYS"
+          printf '%s\n' "$SB_PRIVATE_KEY" > "$PC_SECUREBOOT_KEYS/pc-secureboot.key"
+          printf '%s\n' "$SB_CERT" > "$PC_SECUREBOOT_KEYS/pc-secureboot.crt"
+          cat "$PC_SECUREBOOT_KEYS/pc-secureboot.key" "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" \
+            > "$PC_SECUREBOOT_KEYS/pc-secureboot.pem"
+          openssl x509 -in "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" -outform DER \
+            -out "$PC_SECUREBOOT_KEYS/pc-secureboot.der"
+          chmod 600 "$PC_SECUREBOOT_KEYS/pc-secureboot.key" "$PC_SECUREBOOT_KEYS/pc-secureboot.pem"
+          chmod 644 "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" "$PC_SECUREBOOT_KEYS/pc-secureboot.der"
+          openssl x509 -in "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" -noout -fingerprint -sha256
+
+      - name: Generate a one-run Secure Boot key
+        if: env.SB_PRIVATE_KEY == '' || env.SB_CERT == ''
+        run: |
+          set -e
+          echo "::warning::SB_PRIVATE_KEY/SB_CERT not set; generating a one-run key. Enroll the new DER on the target PC."
+          "$DEVICE_TREE/secureboot/make_keys.sh"
+
+      - name: Build the full PC kernel
+        run: |
+          set -e -o pipefail
+          "$DEVICE_TREE/kernel/build_kernel.sh" all 2>&1 | tee "$GITHUB_WORKspace/build.log"
+
+      - name: Verify the patched kernel and modules
+        run: |
+          set -e
+          make -C "$KERNEL_SRC" O="$KERNEL_OUT" LLVM=1 PATH="$KERNEL_CLANG:$PATH" -s kernelrelease \
+            > "$GITHUB_WORKspace/kernel-release"
+          RELEASE=$(cat "$GITHUB_WORKspace/kernel-release")
+          echo "KERNEL_RELEASE=$RELEASE" >> "$GITHUB_ENV"
+          MODDIR="$KERNEL_OUT/modules-install/lib/modules/$RELEASE"
+          test -d "$MODDIR"
+          grep -q '^CONFIG_DRM_I915=m$' "$KERNEL_OUT/.config"
+          if find "$MODDIR" -name '*.ko.xz' -print -quit | grep -q .; then
+            echo "compressed modules found: remaster_iso.py only installs *.ko" >&2
+            exit 1
+          fi
+          ko=$(find "$MODDIR" -name i915.ko -print -quit)
+          test -n "$ko"
+          ls -lh "$ko"
+          for s in \
+            "Not touching native DSI GPIOs" \
+            "DSB not used for DSI output" \
+            "DSI legacy cursor fastpath" \
+            "DSI suspend: panel will be re-powered" \
+            "DSI resume: replaying native MIPI GPIO"; do
+            grep -aq "$s" "$ko" || { echo "MISSING in i915.ko: $s" >&2; exit 1; }
+            echo "found: $s"
+          done
+
+      - name: Sign the kernel and collect build metadata
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/out/release"
+          sbsign --key "$PC_SECUREBOOT_KEYS/pc-secureboot.key" \
+                 --cert "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" \
+                 --output "$GITHUB_WORKSPACE/out/release/bzImage.signed" \
+                 "$KERNEL_OUT/arch/x86/boot/bzImage"
+          sbverify --cert "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" \
+                   "$GITHUB_WORKSPACE/out/release/bzImage.signed"
+          cp "$KERNEL_OUT/.config" "$GITHUB_WORKSPACE/out/release/config"
+          cp "$GITHUB_WORKspace/kernel-release" "$GITHUB_WORKSPACE/out/release/kernel-release"
+          (cd "$GITHUB_WORKSPACE/out/release" && sha256sum bzImage.signed config kernel-release > SHA256SUMS.build)
+          # Only modules-install is needed from here on; free the tarball-built tree and build output.
+          rm -rf "$KERNEL_SRC"
+          find "$KERNEL_OUT" -mindepth 1 -maxdepth 1 ! -name modules-install -exec rm -rf {} +
+
+      - name: Download and verify the official ISO
+        run: |
+          set -e
+          case "$INPUTS_VARIANT" in
+            microg)
+              iso=lineage-pc-microg-20261211-1911.iso
+              sha=73fa81251e1ef34382916d934bd8ef9eae3b914deac3f14c018a2b9a3bd728a9
+              ;;
+            gapps)
+              iso=lineage-pc-gapps-20261211-1911.iso
+              sha=899e4cfa595f6ebc0b7940c4306ccc04076026685ae8e69ab8d610fff84f5669
+              ;;
+            *)
+              echo "unknown ISO variant: $INPUTS_VARIANT" >&2
+              exit 1
+              ;;
+          esac
+          echo "ISO_FILE=$iso" >> "$GITHUB_ENV"
+          echo "BASE_ISO_SHA256=$sha" >> "$GITHUB_ENV"
+          curl -fL --retry 3 -o "$GITHUB_WORKSPACE/$iso" \
+            "https://downloads.sourceforge.net/project/capivaos/android-17/$iso"
+          printf '%s  %s\n' "$sha" "$iso" | sha256sum -c -
+        env:
+          INPUTS_VARIANT: ${{ inputs.variant }}
+
+      - name: Remaster the ISO with the patched kernel
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/remaster-work" "$GITHUB_WORKSPACE/out/release"
+          MODDIR="$KERNEL_OUT/modules-install/lib/modules/$KERNEL_RELEASE"
+          python3 "$DEVICE_TREE/iso/remaster_iso.py" \
+            "$GITHUB_WORKSPACE/$ISO_FILE" \
+            "$GITHUB_WORKSPACE/out/release/$ISO_FILE" \
+            --kernel "$GITHUB_WORKSPACE/out/release/bzImage.signed" \
+            --modules "$MODDIR" \
+            --key "$PC_SECUREBOOT_KEYS/pc-secureboot.der" \
+            --work "$GITHUB_WORKSPACE/remaster-work"
+          rm -rf "$GITHUB_WORKSPACE/remaster-work"
+          rm -f "$GITHUB_WORKSPACE/$ISO_FILE"
+
+      - name: Split the remastered ISO for GitHub release assets
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/out/release"
+          new_sha=$(sha256sum "$ISO_FILE" | cut -d' ' -f1)
+          split -b 900m -d -a 2 "$ISO_FILE" "$ISO_FILE.part."
+          rebuilt_sha=$(cat "$ISO_FILE".part.* | sha256sum | cut -d' ' -f1)
+          [[ $new_sha == "$rebuilt_sha" ]] || { echo "split verification failed" >&2; exit 1; }
+          echo "REMASTERED_ISO_SHA256=$new_sha" >> "$GITHUB_ENV"
+          printf '%s  %s\n' "$new_sha" "$ISO_FILE" > SHA256SUMS.iso
+          sha256sum "$ISO_FILE".part.* > SHA256SUMS.parts
+          rm -f "$ISO_FILE"
+          tag="iso-remaster-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          cat > RELEASE_NOTES.md <<EOF
+          # MateBook E 2022 i915 fix — remastered ISO
+
+          Base ISO: \`$ISO_FILE\` (SHA-256 \`$BASE_ISO_SHA256\`)
+          Remastered ISO SHA-256: \`$new_sha\`
+          Kernel: Linux $KVER + LineageOS for PCs patches + i915 DSI fixes 0040–0043
+          Kernel release: \`$KERNEL_RELEASE\`
+
+          This ISO changes only the kernel and the modules in \`system.img\`. It is not a full
+          Android rebuild. The kernel is signed with the build's Secure Boot key; the DER is on the
+          ISO as \`ENROLL_THIS_KEY_TOO_kernel.der\`. With Secure Boot on, enroll that key as well as
+          the upstream key (\`ENROLL_THIS_KEY_IN_MOKMANAGER.der\`): GRUB needs the upstream key, the
+          kernel needs this build's key.
+
+          The ISO is split because GitHub limits a single release asset to 2 GiB. Reassemble:
+
+          \`\`\`bash
+          curl -fL -O "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$ISO_FILE.part.00"
+          # ... download every $ISO_FILE.part.* listed in SHA256SUMS.parts
+          cat "$ISO_FILE".part.* > "$ISO_FILE"
+          sha256sum -c SHA256SUMS.iso
+          \`\`\`
+
+          Build metadata: \`bzImage.signed\`, \`config\`, \`kernel-release\`, \`SHA256SUMS.build\`.
+          EOF
+
+      - name: Publish remastered ISO as release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/out/release"
+          gh release create "$RELEASE_TAG" --title "MateBook E i915 fix: $ISO_FILE" \
+            --notes-file RELEASE_NOTES.md
+          gh release upload "$RELEASE_TAG" \
+            "$ISO_FILE".part.* \
+            SHA256SUMS.iso SHA256SUMS.parts SHA256SUMS.build RELEASE_NOTES.md \
+            bzImage.signed config kernel-release \
+            --clobber
+
+      - name: Upload build metadata artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: i915-matebook-e-remaster-metadata
+          path: |
+            build.log
+            out/release/SHA256SUMS.iso
+            out/release/SHA256SUMS.parts
+            out/release/SHA256SUMS.build
+            out/release/RELEASE_NOTES.md
+            out/release/bzImage.signed
+            out/release/config
+            out/release/kernel-release
+          if-no-files-found: error

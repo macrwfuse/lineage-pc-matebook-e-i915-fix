@@ -73,9 +73,26 @@ PC_SECUREBOOT_KEYS=~/keys android_device_pc_x86_64/kernel/build_kernel.sh all
    产物 `i915-matebook-e-7.2` 包含 `i915.ko`、`bzImage`、`.config`、`build.log`、
    `SHA256SUMS`。
 
-注意：CI 的 `i915.ko` 来自 vanilla 7.2 + 这四个补丁，**不能**直接替换 PC 镜像里
+注意：`build-i915.yml` 的 `i915.ko` 来自 vanilla 7.2 + 这四个补丁，**不能**直接替换 PC 镜像里
 的模块（版本、签名、Fedora config 都不同）。它的用途是证明补丁能编译、内容确实
 进入产物；真正可用的内核由设备树自己的 `build_kernel.sh` 构建。
+
+`build-iso-remaster.yml` 是真正可用的镜像流水线：手动触发，用 Linux 7.2.15 +
+设备树的全部内核补丁和这四个 i915 补丁构建完整内核，签名后 remaster 进官方 ISO，
+除内核与模块外，`--key` 还会把本次签名证书放进 ISO 供 MokManager enroll，并更新
+`SECURE_BOOT.txt`；其余 Android 内容不变。它在
+`ubuntu-24.04` 标准 runner 上运行；磁盘紧张，可选择不构建 wl / facetimehd / vd55g0
+这三个树外模块。产物是 GitHub Release（ISO 按 900 MiB 分片，因为单个 release
+asset 上限 2 GiB），附 `SHA256SUMS.iso` / `SHA256SUMS.parts`。
+
+Secure Boot 密钥有两种模式：
+
+- 设置仓库 secrets `SB_PRIVATE_KEY`（PEM 私钥）和 `SB_CERT`（PEM 证书）：每次构建
+  用同一把钥匙，已经 enroll 过 DER 的机器升级后不用重复 enroll；
+- 不设置 secrets：每次构建临时生成新钥匙，ISO 自带 `ENROLL_THIS_KEY_TOO_kernel.der`，
+  真机每次都要重新 enroll。
+
+私有密钥只写入 runner 的临时目录，不会进产物、artifact 或仓库。
 
 ## 运行时开关
 
