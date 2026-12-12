@@ -36,7 +36,7 @@ jobs:
             echo "== linux-$v"
             for p in patches/*.patch; do
               echo "-- $(basename "$p")"
-              (cd "linux-$v" && git apply --verbose "$p")
+              git apply --verbose --directory="linux-$v" "$p"
             done
             find "linux-$v" -name '*.rej' -o -name '*.orig' | (! grep .) || {
               echo "rejects in linux-$v" >&2; exit 1; }
@@ -87,10 +87,11 @@ jobs:
       - name: Apply patches
         run: |
           set -e
-          cd "linux-${KVER}"
-          for p in ../patches/*.patch; do
+          # git apply runs at the checkout root (it is the enclosing repository);
+          # --directory puts the patched files into the extracted kernel tree.
+          for p in patches/*.patch; do
             echo "== $(basename "$p")"
-            git apply -v "$p"
+            git apply --verbose --directory="linux-${KVER}" "$p"
           done
 
       - name: Configure
