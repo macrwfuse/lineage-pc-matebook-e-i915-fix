@@ -213,14 +213,14 @@ jobs:
       - name: Build the full PC kernel
         run: |
           set -e -o pipefail
-          "$DEVICE_TREE/kernel/build_kernel.sh" all 2>&1 | tee "$GITHUB_WORKspace/build.log"
+          "$DEVICE_TREE/kernel/build_kernel.sh" all 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
       - name: Verify the patched kernel and modules
         run: |
           set -e
           make -C "$KERNEL_SRC" O="$KERNEL_OUT" LLVM=1 PATH="$KERNEL_CLANG:$PATH" -s kernelrelease \
-            > "$GITHUB_WORKspace/kernel-release"
-          RELEASE=$(cat "$GITHUB_WORKspace/kernel-release")
+            > "$GITHUB_WORKSPACE/kernel-release"
+          RELEASE=$(cat "$GITHUB_WORKSPACE/kernel-release")
           echo "KERNEL_RELEASE=$RELEASE" >> "$GITHUB_ENV"
           MODDIR="$KERNEL_OUT/modules-install/lib/modules/$RELEASE"
           test -d "$MODDIR"
@@ -253,7 +253,7 @@ jobs:
           sbverify --cert "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" \
                    "$GITHUB_WORKSPACE/out/release/bzImage.signed"
           cp "$KERNEL_OUT/.config" "$GITHUB_WORKSPACE/out/release/config"
-          cp "$GITHUB_WORKspace/kernel-release" "$GITHUB_WORKSPACE/out/release/kernel-release"
+          cp "$GITHUB_WORKSPACE/kernel-release" "$GITHUB_WORKSPACE/out/release/kernel-release"
           (cd "$GITHUB_WORKSPACE/out/release" && sha256sum bzImage.signed config kernel-release > SHA256SUMS.build)
           # Only modules-install is needed from here on; free the tarball-built tree and build output.
           rm -rf "$KERNEL_SRC"
