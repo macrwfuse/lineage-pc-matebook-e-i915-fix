@@ -93,37 +93,42 @@ def extract_system(image, dest):
     run(['fsck.erofs', '--extract=' + str(dest), '--xattrs', str(image)])
 
 
-def label_module_files(target, modules, indexes, contexts):
+def label_module_files(target, modules, indexes):
     for name, src in sorted({**modules, **indexes}.items()):
         dst = target / name
         shutil.copy(src, dst)
         os.chmod(dst, 0o644)
-        try:
-            os.setxattr(dst, 'security.selinux', VENDOR_FILE.encode() + b'\0')
-        except OSError:
-            # --file-contexts supplies the label if this filesystem refuses security xattrs.
-            pass
-    contexts.write_text('/system/vendor/lib/modules(/.*)? ' + VENDOR_FILE + '\n')
+        # The whole remaster runs as root so this succeeds and mkfs keeps the label.
+        os.setxattr(dst, 'security.selinux', VENDOR_FILE.encode() + b'\0')
+
+
+def find_modules_dir(extracted):
+    # LineageOS-for-PCs images are system-as-root; some builds put modules under /vendor instead.
+    for rel in ('system/vendor/lib/modules', 'vendor/lib/modules'):
+        path = extracted / rel
+        if path.is_dir():
+            return path
+    roots = sorted(str(p.relative_to(extracted)) for p in extracted.rglob('*') if p.is_dir())
+    raise SystemExit(f'no modules directory in extracted system.img; sample dirs: {roots[:40]}')
 
 
 def edit_system(image, modules, work, uuid, timestamp):
     extracted = work / 'system-root'
     extract_system(image, extracted)
-    target = extracted / 'system' / MODULES.lstrip('/')
+    target = find_modules_dir(extracted)
     official_load_path = target / 'modules.load'
     official_load = official_load_path.read_text().split() if official_load_path.exists() else []
     indexes = make_indexes(modules, official_load, work)
-    old = {p.name for p in target.iterdir() if p.is_file()} if target.exists() else set()
-    target.mkdir(parents=True, exist_ok=True)
+    old = {p.name for p in target.iterdir() if p.is_file()}
     for name in old:
         (target / name).unlink()
-    contexts = work / 'file-contexts'
-    label_module_files(target, modules, indexes, contexts)
+    label_module_files(target, modules, indexes)
     rebuilt = work / 'system.rebuilt.img'
+    # Root extraction restored every security.selinux xattr on the source tree, so mkfs
+    # reproduces the labels without --file-contexts (which would need a full policy file).
     run([
         'mkfs.erofs', '-b4096', '-zlz4', '-C16384', '-Efragments',
-        '-U', uuid, '--file-contexts=' + str(contexts),
-        '-T', str(timestamp), '--mkfs-time',
+        '-U', uuid, '-T', str(timestamp), '--mkfs-time',
         str(rebuilt), str(extracted),
     ])
     run(['fsck.erofs', str(rebuilt)])
