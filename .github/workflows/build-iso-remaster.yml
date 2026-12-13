@@ -71,7 +71,7 @@ jobs:
             bc bison flex libelf-dev libssl-dev zlib1g-dev \
             xz-utils zstd make git curl patch \
             openssl sbsigntool \
-            xorriso e2fsprogs kmod mtools \
+            xorriso e2fsprogs kmod mtools erofs-utils \
             python3 python3-pip
 
       - name: Build clang symlink farm for LLVM=1
@@ -289,6 +289,14 @@ jobs:
           set -e
           mkdir -p "$GITHUB_WORKSPACE/remaster-work" "$GITHUB_WORKSPACE/out/release"
           MODDIR="$KERNEL_OUT/modules-install/lib/modules/$KERNEL_RELEASE"
+          mkdir -p "$GITHUB_WORKSPACE/remaster-probe"
+          xorriso -osirrox on -indev "$GITHUB_WORKSPACE/$ISO_FILE" \
+            -extract / "$GITHUB_WORKSPACE/remaster-probe"
+          {
+            file "$GITHUB_WORKSPACE/remaster-probe/lineage/system.img"
+            dump.erofs -s "$GITHUB_WORKSPACE/remaster-probe/lineage/system.img"
+            dump.erofs --ls --path=/system/vendor/lib/modules "$GITHUB_WORKSPACE/remaster-probe/lineage/system.img"
+          } 2>&1 | tee "$GITHUB_WORKSPACE/erofs-probe.log" || true
           python3 "$DEVICE_TREE/iso/remaster_iso.py" \
             "$GITHUB_WORKSPACE/$ISO_FILE" \
             "$GITHUB_WORKSPACE/out/release/$ISO_FILE" \
@@ -296,7 +304,7 @@ jobs:
             --modules "$MODDIR" \
             --key "$PC_SECUREBOOT_KEYS/pc-secureboot.der" \
             --work "$GITHUB_WORKSPACE/remaster-work"
-          rm -rf "$GITHUB_WORKSPACE/remaster-work"
+          rm -rf "$GITHUB_WORKSPACE/remaster-work" "$GITHUB_WORKSPACE/remaster-probe"
           rm -f "$GITHUB_WORKSPACE/$ISO_FILE"
 
       - name: Split the remastered ISO for GitHub release assets
@@ -359,6 +367,7 @@ jobs:
           name: i915-matebook-e-remaster-metadata
           path: |
             build.log
+            erofs-probe.log
             out/release/SHA256SUMS.iso
             out/release/SHA256SUMS.parts
             out/release/SHA256SUMS.build
