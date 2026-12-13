@@ -71,8 +71,26 @@ jobs:
             bc bison flex libelf-dev libssl-dev zlib1g-dev \
             xz-utils zstd make git curl patch \
             openssl sbsigntool \
-            xorriso e2fsprogs kmod mtools erofs-utils \
+            xorriso e2fsprogs kmod mtools \
+            autoconf automake libtool pkg-config \
+            liblz4-dev libselinux1-dev uuid-dev zlib1g-dev \
             python3 python3-pip
+
+      - name: Build erofs-utils v1.9 with xattr support
+        run: |
+          set -e
+          src="$GITHUB_WORKSPACE/external/erofs-utils"
+          prefix="$GITHUB_WORKSPACE/erofs-utils-install"
+          mkdir -p "$src"
+          git init -q "$src"
+          git -C "$src" remote add origin https://github.com/erofs/erofs-utils.git
+          git -C "$src" fetch -q --depth 1 origin 0cf086ca8299aff28928f4f3a20e7f6f959f72ad
+          git -C "$src" checkout -q FETCH_HEAD
+          (cd "$src" && ./autogen.sh && ./configure --prefix="$prefix" --with-selinux && make -j4 && make install)
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          export PATH="$prefix/bin:$PATH"
+          fsck.erofs --version
+          mkfs.erofs --version
 
       - name: Build clang symlink farm for LLVM=1
         run: |
@@ -297,7 +315,7 @@ jobs:
             dump.erofs -s "$GITHUB_WORKSPACE/remaster-probe/lineage/system.img"
             dump.erofs --ls --path=/system/vendor/lib/modules "$GITHUB_WORKSPACE/remaster-probe/lineage/system.img"
           } 2>&1 | tee "$GITHUB_WORKSPACE/erofs-probe.log" || true
-          python3 "$DEVICE_TREE/iso/remaster_iso.py" \
+          python3 "$GITHUB_WORKSPACE/iso/remaster_iso_erofs.py" \
             "$GITHUB_WORKSPACE/$ISO_FILE" \
             "$GITHUB_WORKSPACE/out/release/$ISO_FILE" \
             --kernel "$GITHUB_WORKSPACE/out/release/bzImage.signed" \
