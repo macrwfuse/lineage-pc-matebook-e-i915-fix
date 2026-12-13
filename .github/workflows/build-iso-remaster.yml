@@ -315,7 +315,8 @@ jobs:
             dump.erofs -s "$GITHUB_WORKSPACE/remaster-probe/lineage/system.img"
             dump.erofs --ls --path=/system/vendor/lib/modules "$GITHUB_WORKSPACE/remaster-probe/lineage/system.img"
           } 2>&1 | tee "$GITHUB_WORKSPACE/erofs-probe.log" || true
-          python3 "$GITHUB_WORKSPACE/iso/remaster_iso_erofs.py" \
+          # Only root can read/write security.selinux xattrs; the remaster must preserve them.
+          sudo env PATH="$PATH" python3 "$GITHUB_WORKSPACE/iso/remaster_iso_erofs.py" \
             "$GITHUB_WORKSPACE/$ISO_FILE" \
             "$GITHUB_WORKSPACE/out/release/$ISO_FILE" \
             --kernel "$GITHUB_WORKSPACE/out/release/bzImage.signed" \

@@ -90,6 +90,8 @@ def make_indexes(modules, official_load, work):
 def extract_system(image, dest):
     # --xattrs restores security.selinux, which mkfs.erofs would otherwise omit.
     # fsck.erofs checks every inode while extracting, so a corrupt source stops us here.
+    # fsck.erofs --extract=DIR requires DIR to exist already.
+    dest.mkdir(parents=True, exist_ok=True)
     run(['fsck.erofs', '--extract=' + str(dest), '--xattrs', str(image)])
 
 
