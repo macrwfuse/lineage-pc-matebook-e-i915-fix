@@ -62,7 +62,7 @@ jobs:
             liblz4-dev libselinux1-dev uuid-dev zlib1g-dev \
             python3 curl jq zstd
 
-      - name: Build erofs-utils v1.9 with xattr support
+      - name: Build erofs-utils v1.9.4 with xattr support
         run: |
           set -e
           src="$GITHUB_WORKSPACE/external/erofs-utils"
@@ -70,7 +70,10 @@ jobs:
           mkdir -p "$src"
           git init -q "$src"
           git -C "$src" remote add origin https://github.com/erofs/erofs-utils.git
-          git -C "$src" fetch -q --depth 1 origin 0cf086ca8299aff28928f4f3a20e7f6f959f72ad
+          # v1.9.4 supports fsck.erofs --path, needed to avoid extracting the
+          # internal packed inode over the destination directory on EROFS
+          # images with fragments.
+          git -C "$src" fetch -q --depth 1 origin 20ca6747ae03043895a3120c1ea3c863a573213a
           git -C "$src" checkout -q FETCH_HEAD
           (cd "$src" && ./autogen.sh && ./configure --prefix="$prefix" --with-selinux && make -j4 && make install)
           echo "$prefix/bin" >> "$GITHUB_PATH"
