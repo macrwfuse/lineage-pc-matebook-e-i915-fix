@@ -59,6 +59,10 @@ jobs:
       - name: Install kernel toolchain
         run: |
           set -e
+          # GitHub's preinstalled Microsoft apt source intermittently returns 403
+          # and breaks apt-get update; none of our packages come from it.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                     /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang-18 lld-18 llvm-18 libclang-18-dev \
