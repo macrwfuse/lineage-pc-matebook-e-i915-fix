@@ -1,8 +1,9 @@
 name: build-iso-remaster
 
-# Kernel + ISO remaster for MateBook E 2022 (LineageOS for PCs, Linux 7.2).
-# Does not rebuild Android: starts from a released ISO, replaces only /lineage/kernel and the
-# modules in system.img. Triggered manually because a full kernel build is expensive.
+# Step 2 of the MateBook E 2022 ISO remaster. Starts from the kernel artifact
+# published by build-iso-kernel.yml, so remaster retries never rebuild Linux.
+# Downloads an official ISO and replaces only /lineage/kernel and the modules
+# in its EROFS system.img.
 
 on:
   workflow_dispatch:
@@ -14,17 +15,18 @@ on:
         options:
           - microg
           - gapps
-      jobs:
-        description: Kernel build jobs (4 is safe on a standard 4-vCPU runner)
+      kernel_run_id:
+        description: Successful build-iso-kernel run ID (blank uses the latest successful run)
         type: string
-        default: "4"
-      extra_modules:
-        description: Also build wl, facetimehd and vd55g0 out-of-tree modules
-        type: boolean
-        default: true
+        default: ""
+      kernel_artifact_run_id:
+        description: Deprecated alias for kernel_run_id (blank uses kernel_run_id)
+        type: string
+        default: ""
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: iso-remaster-${{ github.ref }}
@@ -36,45 +38,25 @@ defaults:
 
 env:
   KVER: "7.2.15"
-  KERNEL_TARBALL: linux-7.2.15.tar.xz
-  KERNEL_URL: https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.2.15.tar.xz
-  DEVICE_TREE: ${{ github.workspace }}/device/pc/pc_x86_64
-  KERNEL_SRC: ${{ github.workspace }}/kernel/pc
-  KERNEL_OUT: ${{ github.workspace }}/out/kernel-pc
-  KERNEL_CLANG: ${{ github.workspace }}/clang-bin
-  KERNEL_ANDROID_BASE: ${{ github.workspace }}/kernel/configs/b/android-6.12/android-base.config
-  KERNEL_JOBS: ${{ inputs.jobs }}
-  KERNEL_WL: ${{ inputs.extra_modules && '1' || '0' }}
-  KERNEL_FACETIMEHD: ${{ inputs.extra_modules && '1' || '0' }}
-  KERNEL_VD55G0: ${{ inputs.extra_modules && '1' || '0' }}
-  LIBCLANG_PATH: /usr/lib/llvm-18/lib
-  LOCALVERSION: ""
+  KERNEL_ARTIFACT_NAME: i915-matebook-e-remaster-kernel
 
 jobs:
   remaster:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    env:
-      PC_SECUREBOOT_KEYS: ${{ github.workspace }}/pc-keys
-      SB_PRIVATE_KEY: ${{ secrets.SB_PRIVATE_KEY }}
-      SB_CERT: ${{ secrets.SB_CERT }}
+    timeout-minutes: 240
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install toolchain and remaster tools
+      - name: Install remaster tools
         run: |
           set -e
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-18 lld-18 llvm-18 libclang-18-dev \
-            bc bison flex libelf-dev libssl-dev zlib1g-dev \
-            xz-utils zstd make git curl patch \
-            openssl sbsigntool \
-            xorriso e2fsprogs kmod mtools \
+            xorriso kmod mtools openssl \
             autoconf automake libtool pkg-config \
             liblz4-dev libselinux1-dev uuid-dev zlib1g-dev \
-            python3 python3-pip
+            python3 curl jq zstd
 
       - name: Build erofs-utils v1.9 with xattr support
         run: |
@@ -92,190 +74,40 @@ jobs:
           fsck.erofs --version
           mkfs.erofs --version
 
-      - name: Build clang symlink farm for LLVM=1
+      - name: Download and unpack the kernel artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_RUN_ID: ${{ inputs.kernel_run_id || inputs.kernel_artifact_run_id }}
         run: |
           set -e
-          mkdir -p "$KERNEL_CLANG"
-          link() {
-            local target=$1 source=$2
-            if command -v "$source" >/dev/null 2>&1; then
-              ln -sf "$(command -v "$source")" "$KERNEL_CLANG/$target"
-            fi
-          }
-          link clang clang-18
-          link clang++ clang++-18
-          link ld.lld ld.lld-18
-          link lld lld-18
-          link llvm-config llvm-config-18
-          for tool in ar nm objcopy objdump readelf readobj ranlib strip profdata cov \
-                      symbolizer addr2line; do
-            link "llvm-$tool" "llvm-$tool-18"
-          done
-          ls -l "$KERNEL_CLANG"
-
-      - name: Install Fedora-matching Rust toolchain
-        run: |
-          set -e
-          rust_ok=1
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
-            sh -s -- -y --profile minimal --default-toolchain 1.99.1 --component rust-src || rust_ok=0
-          if [[ $rust_ok == 1 ]]; then
-            . "$HOME/.cargo/env"
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-            export PATH="$HOME/.cargo/bin:$PATH"
-            rustc --version
-            cargo install --locked --version 0.71.1 bindgen-cli || rust_ok=0
-          fi
-          if [[ $rust_ok == 1 ]]; then
-            echo "CI_RUST_DISABLE=0" >> "$GITHUB_ENV"
+          repo="$GITHUB_REPOSITORY"
+          if [[ -n "$KERNEL_RUN_ID" ]]; then
+            run_id="$KERNEL_RUN_ID"
           else
-            echo "::warning::Rust 1.99.1/bindgen unavailable; building with CONFIG_RUST=n"
-            echo "CI_RUST_DISABLE=1" >> "$GITHUB_ENV"
+            run_id=$(gh api "repos/$repo/actions/workflows/build-iso-kernel.yml/runs?status=success&per_page=1" \
+              --jq '.workflow_runs[0].id')
           fi
-
-      - name: Cache the Linux tarball
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.KERNEL_TARBALL }}
-          key: linux-tarball-${{ env.KVER }}-v1
-
-      - name: Download Linux ${{ env.KVER }}
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -e
-          if [[ ! -s "$KERNEL_TARBALL" ]]; then
-            curl -fL --retry 3 -o "$KERNEL_TARBALL" "$KERNEL_URL"
-          fi
-          ls -lh "$KERNEL_TARBALL"
-
-      - name: Clone pinned device tree and build inputs
-        run: |
-          set -e
-          clone_pin() {
-            local url=$1 ref=$2 dir=$3
-            mkdir -p "$dir"
-            git init -q "$dir"
-            git -C "$dir" remote add origin "$url"
-            git -C "$dir" fetch -q --depth 1 origin "$ref"
-            git -C "$dir" checkout -q FETCH_HEAD
-          }
-          clone_pin https://github.com/mateusseiboth/android_device_pc_x86_64.git \
-            93bc9e718d8625c26c0dc87c340db91f9550664e \
-            "$DEVICE_TREE"
-          clone_pin https://github.com/LineageOS/android_kernel_configs.git \
-            200b3987b78fc25015bf826b281f0c3851daf146 \
-            "$GITHUB_WORKSPACE/kernel/configs"
-          clone_pin https://github.com/mateusseiboth/linux-surface.git \
-            3c4b467134a90e07f8e444762bac0bf4be1d315e \
-            "$GITHUB_WORKSPACE/external/linux-surface"
-          clone_pin https://github.com/mateusseiboth/broadcom-wl-linux-mainline.git \
-            29581bab82db11a265d821e449efabba70909adf \
-            "$GITHUB_WORKSPACE/external/broadcom-wl"
-
-      - name: Prepare the kernel/pc git tree
-        run: |
-          set -e
-          mkdir -p "$KERNEL_SRC"
-          tar -xJf "$GITHUB_WORKSPACE/$KERNEL_TARBALL" --strip-components=1 -C "$KERNEL_SRC"
-          git -C "$KERNEL_SRC" init -q
-          git -C "$KERNEL_SRC" config user.email ci@users.noreply.github.com
-          git -C "$KERNEL_SRC" config user.name ci
-          git -C "$KERNEL_SRC" add -A
-          git -C "$KERNEL_SRC" commit -qm "Linux $KVER"
-
-      - name: Add the i915 patches and CI config fragment
-        run: |
-          set -e
-          cp "$GITHUB_WORKSPACE"/patches/004*.patch "$DEVICE_TREE/kernel/patches/"
-          # 0043 changes the signature introduced by 0040, so only the whole series is checkable.
-          # apply the four patches here in order; build_kernel.sh resets and reapplies every
-          # file in kernel/patches/, so this is also an exact check that build_kernel.sh can do it.
-          for p in "$GITHUB_WORKSPACE"/patches/004*.patch; do
-            echo "-- applying $(basename "$p")"
-            git -C "$KERNEL_SRC" apply "$p"
-          done
-          fragment="$DEVICE_TREE/kernel/config.d/zz-ci-remaster.config"
-          cat > "$fragment" <<'EOF'
-          # CONFIG_MODULE_COMPRESS is not set
-          # CONFIG_MODULE_COMPRESS_XZ is not set
-          # CONFIG_DEBUG_INFO_BTF_MODULES is not set
-          CONFIG_DEBUG_INFO_NONE=y
-          EOF
-          if [[ ${CI_RUST_DISABLE:-0} == 1 ]]; then
-            echo '# CONFIG_RUST is not set' >> "$fragment"
-          fi
-          cat "$fragment"
-
-      - name: Import fixed Secure Boot key from secrets
-        if: env.SB_PRIVATE_KEY != '' && env.SB_CERT != ''
-        run: |
-          set -e
-          install -d -m 700 "$PC_SECUREBOOT_KEYS"
-          printf '%s\n' "$SB_PRIVATE_KEY" > "$PC_SECUREBOOT_KEYS/pc-secureboot.key"
-          printf '%s\n' "$SB_CERT" > "$PC_SECUREBOOT_KEYS/pc-secureboot.crt"
-          cat "$PC_SECUREBOOT_KEYS/pc-secureboot.key" "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" \
-            > "$PC_SECUREBOOT_KEYS/pc-secureboot.pem"
-          openssl x509 -in "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" -outform DER \
-            -out "$PC_SECUREBOOT_KEYS/pc-secureboot.der"
-          chmod 600 "$PC_SECUREBOOT_KEYS/pc-secureboot.key" "$PC_SECUREBOOT_KEYS/pc-secureboot.pem"
-          chmod 644 "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" "$PC_SECUREBOOT_KEYS/pc-secureboot.der"
-          openssl x509 -in "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" -noout -fingerprint -sha256
-
-      - name: Generate a one-run Secure Boot key
-        if: env.SB_PRIVATE_KEY == '' || env.SB_CERT == ''
-        run: |
-          set -e
-          echo "::warning::SB_PRIVATE_KEY/SB_CERT not set; generating a one-run key. Enroll the new DER on the target PC."
-          "$DEVICE_TREE/secureboot/make_keys.sh"
-
-      - name: Build the full PC kernel
-        run: |
-          set -e -o pipefail
-          "$DEVICE_TREE/kernel/build_kernel.sh" all 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-
-      - name: Verify the patched kernel and modules
-        run: |
-          set -e
-          make -C "$KERNEL_SRC" O="$KERNEL_OUT" LLVM=1 PATH="$KERNEL_CLANG:$PATH" -s kernelrelease \
-            > "$GITHUB_WORKSPACE/kernel-release"
-          RELEASE=$(cat "$GITHUB_WORKSPACE/kernel-release")
-          echo "KERNEL_RELEASE=$RELEASE" >> "$GITHUB_ENV"
-          MODDIR="$KERNEL_OUT/modules-install/lib/modules/$RELEASE"
-          test -d "$MODDIR"
-          grep -q '^CONFIG_DRM_I915=m$' "$KERNEL_OUT/.config"
-          if find "$MODDIR" -name '*.ko.xz' -print -quit | grep -q .; then
-            echo "compressed modules found: remaster_iso.py only installs *.ko" >&2
-            exit 1
-          fi
-          ko=$(find "$MODDIR" -name i915.ko -print -quit)
-          test -n "$ko"
-          ls -lh "$ko"
-          for s in \
-            "Not touching native DSI GPIOs" \
-            "DSB not used for DSI output" \
-            "DSI legacy cursor fastpath" \
-            "DSI suspend: panel will be re-powered" \
-            "DSI resume: replaying native MIPI GPIO"; do
-            grep -aq "$s" "$ko" || { echo "MISSING in i915.ko: $s" >&2; exit 1; }
-            echo "found: $s"
-          done
-
-      - name: Sign the kernel and collect build metadata
-        run: |
-          set -e
+          test -n "$run_id" && [[ "$run_id" =~ ^[0-9]+$ ]]
+          artifacts=$(mktemp)
+          gh api "repos/$repo/actions/runs/$run_id/artifacts?per_page=100" > "$artifacts"
+          artifact_id=$(jq -r --arg name "$KERNEL_ARTIFACT_NAME" \
+            '.artifacts[] | select(.name == $name and .expired == false) | .id' "$artifacts" | head -n1)
+          test -n "$artifact_id"
+          mkdir -p "$GITHUB_WORKSPACE/kernel-artifact"
+          gh api "repos/$repo/actions/artifacts/$artifact_id/zip" > "$GITHUB_WORKSPACE/kernel.zip"
+          unzip -q "$GITHUB_WORKSPACE/kernel.zip" -d "$GITHUB_WORKSPACE/kernel-artifact"
           mkdir -p "$GITHUB_WORKSPACE/out/release"
-          sbsign --key "$PC_SECUREBOOT_KEYS/pc-secureboot.key" \
-                 --cert "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" \
-                 --output "$GITHUB_WORKSPACE/out/release/bzImage.signed" \
-                 "$KERNEL_OUT/arch/x86/boot/bzImage"
-          sbverify --cert "$PC_SECUREBOOT_KEYS/pc-secureboot.crt" \
-                   "$GITHUB_WORKSPACE/out/release/bzImage.signed"
-          cp "$KERNEL_OUT/.config" "$GITHUB_WORKSPACE/out/release/config"
-          cp "$GITHUB_WORKSPACE/kernel-release" "$GITHUB_WORKSPACE/out/release/kernel-release"
-          (cd "$GITHUB_WORKSPACE/out/release" && sha256sum bzImage.signed config kernel-release > SHA256SUMS.build)
-          # Only modules-install is needed from here on; free the tarball-built tree and build output.
-          rm -rf "$KERNEL_SRC"
-          find "$KERNEL_OUT" -mindepth 1 -maxdepth 1 ! -name modules-install -exec rm -rf {} +
+          cd "$GITHUB_WORKSPACE/kernel-artifact"
+          cp bzImage.signed config kernel-release pc-secureboot.der SHA256SUMS.build \
+            "$GITHUB_WORKSPACE/out/release/"
+          RELEASE=$(cat kernel-release)
+          echo "KERNEL_RELEASE=$RELEASE" >> "$GITHUB_ENV"
+          mkdir -p "$GITHUB_WORKSPACE/kernel-modules"
+          tar --zstd -xf modules-install.tar.zst -C "$GITHUB_WORKSPACE/kernel-modules"
+          MODDIR="$GITHUB_WORKSPACE/kernel-modules/modules-install/lib/modules/$RELEASE"
+          test -d "$MODDIR"
+          echo "MODDIR=$MODDIR" >> "$GITHUB_ENV"
+          (cd "$GITHUB_WORKSPACE/out/release" && sha256sum -c SHA256SUMS.build)
 
       - name: Download and verify the official ISO
         run: |
@@ -306,7 +138,6 @@ jobs:
         run: |
           set -e
           mkdir -p "$GITHUB_WORKSPACE/remaster-work" "$GITHUB_WORKSPACE/out/release"
-          MODDIR="$KERNEL_OUT/modules-install/lib/modules/$KERNEL_RELEASE"
           mkdir -p "$GITHUB_WORKSPACE/remaster-probe"
           xorriso -osirrox on -indev "$GITHUB_WORKSPACE/$ISO_FILE" \
             -extract / "$GITHUB_WORKSPACE/remaster-probe"
@@ -321,7 +152,7 @@ jobs:
             "$GITHUB_WORKSPACE/out/release/$ISO_FILE" \
             --kernel "$GITHUB_WORKSPACE/out/release/bzImage.signed" \
             --modules "$MODDIR" \
-            --key "$PC_SECUREBOOT_KEYS/pc-secureboot.der" \
+            --key "$GITHUB_WORKSPACE/out/release/pc-secureboot.der" \
             --work "$GITHUB_WORKSPACE/remaster-work"
           rm -rf "$GITHUB_WORKSPACE/remaster-work" "$GITHUB_WORKSPACE/remaster-probe"
           rm -f "$GITHUB_WORKSPACE/$ISO_FILE"
@@ -385,7 +216,6 @@ jobs:
         with:
           name: i915-matebook-e-remaster-metadata
           path: |
-            build.log
             erofs-probe.log
             out/release/SHA256SUMS.iso
             out/release/SHA256SUMS.parts

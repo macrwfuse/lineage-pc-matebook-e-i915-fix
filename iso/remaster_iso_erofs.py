@@ -92,7 +92,10 @@ def extract_system(image, dest):
     # fsck.erofs checks every inode while extracting, so a corrupt source stops us here.
     # fsck.erofs --extract=DIR requires DIR to exist already.
     dest.mkdir(parents=True, exist_ok=True)
-    run(['fsck.erofs', '--extract=' + str(dest), '--xattrs', str(image)])
+    # --path=/ checks/extracts the whole tree from the root but skips the
+    # internal packed_inode check. Without it, fsck tries to write that inode
+    # to DIR itself and fails with "File exists" on images using fragments.
+    run(['fsck.erofs', '--extract=' + str(dest), '--xattrs', '--path=/', str(image)])
 
 
 def label_module_files(target, modules, indexes):
