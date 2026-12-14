@@ -161,7 +161,8 @@ jobs:
             --modules "$MODDIR" \
             --key "$GITHUB_WORKSPACE/out/release/pc-secureboot.der" \
             --work "$GITHUB_WORKSPACE/remaster-work"
-          rm -rf "$GITHUB_WORKSPACE/remaster-work" "$GITHUB_WORKSPACE/remaster-probe"
+          # The probe tree contains root-owned files from fsck.erofs --extract.
+          sudo rm -rf "$GITHUB_WORKSPACE/remaster-work" "$GITHUB_WORKSPACE/remaster-probe"
           rm -f "$GITHUB_WORKSPACE/$ISO_FILE"
 
       - name: Split the remastered ISO for GitHub release assets
