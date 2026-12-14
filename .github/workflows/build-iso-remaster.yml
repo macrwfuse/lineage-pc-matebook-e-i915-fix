@@ -118,12 +118,12 @@ jobs:
           set -e
           case "$INPUTS_VARIANT" in
             microg)
-              iso=lineage-pc-microg-20261212-2227.iso
-              sha=deb0029fecc6631cb6ae7feba1007b55482d38f14931fe3d80498f75e5b7b632
+              iso=lineage-pc-microg-20261213-1828.iso
+              sha=78f7d206abb83f8a112d09d79cb739ba72546712913d55139157e788178e4b7c
               ;;
             gapps)
-              iso=lineage-pc-gapps-20261212-2227.iso
-              sha=a265d108023ca007d541001eee928a10f370507d054844ac702770d3d5dfae7f
+              iso=lineage-pc-gapps-20261213-1504.iso
+              sha=36f3868f465fa08e604fad4062795e855ca606e90e81715c2cd9cd8938fd4116
               ;;
             *)
               echo "unknown ISO variant: $INPUTS_VARIANT" >&2
